@@ -574,7 +574,7 @@ def test_hosted_route_rejects_unreachable_providers():
 
 
 def test_split_system_for_anthropic_separates_system_and_conversation():
-    system, convo = comparisons._split_system_for_anthropic(
+    system, convo = llm._split_system_for_anthropic(
         [
             {"role": "system", "content": "You are RegCheck."},
             {"role": "user", "content": "Compare these documents."},
@@ -591,8 +591,8 @@ def test_claude_response_text_concatenates_text_blocks_only():
                 self.text = text
 
     response = SimpleNamespace(content=[_Block("Hello "), _Block(), _Block("world")])
-    assert comparisons._claude_response_text(response) == "Hello world"
-    assert comparisons._claude_response_text(SimpleNamespace(content=None)) == ""
+    assert llm._claude_response_text(response) == "Hello world"
+    assert llm._claude_response_text(SimpleNamespace(content=None)) == ""
 
 
 def test_claude_chat_sends_system_separately_and_returns_text(monkeypatch):
@@ -2447,14 +2447,11 @@ async def test_clinical_flow_dimensions_run_in_parallel(tmp_path, monkeypatch):
         comparisons, "extract_nested_trial_with_metadata",
         lambda nct, **k: ({"protocolSection": {"x": "y"}}, {}), raising=False,
     )
-    try:
-        res = await comparisons.clinical_trial_comparison(
-            "NCT00000000", str(paper), ".txt", "claude", "pymupdf",
-            selected_dimensions=_dims(3),
-            comparison_runner=_timed_runner(state, {"D0": 0.1, "D1": 0.05}),
-        )
-    except TypeError:
-        pytest.skip("clinical signature differs")
+    res = await comparisons.clinical_trial_comparison(
+        "NCT00000000", str(paper), ".txt", "claude", parser_choice="pymupdf",
+        selected_dimensions=_dims(3),
+        comparison_runner=_timed_runner(state, {"D0": 0.1, "D1": 0.05}),
+    )
     assert [i.dimension for i in res.items] == ["D0", "D1", "D2"]
     assert state["peak"] >= 2
 

@@ -161,6 +161,24 @@ def _maybe_write_html_report(args, payload: dict, evidence_out: dict | None) -> 
     logger.info("Wrote browsable HTML report to %s", report_path)
 
 
+def _thin_registration_decider(mode: str | None):
+    """What to do when the registration has almost no text: 'ask' (default)
+    prompts on a terminal and otherwise continues, 'continue' runs with the
+    warning, 'stop' ends the run before any model is called."""
+    mode = (mode or "ask").strip().lower()
+
+    def decide(warning: dict) -> bool:
+        print(f"Warning: {warning.get('title')}. {warning.get('message')}", file=sys.stderr)
+        if mode == "stop":
+            return False
+        if mode == "ask" and sys.stdin.isatty() and sys.stderr.isatty():
+            print("Run the comparison anyway? [y/N] ", end="", file=sys.stderr, flush=True)
+            return sys.stdin.readline().strip().lower() in ("y", "yes")
+        return True
+
+    return decide
+
+
 async def _run_general(args) -> dict:
     dimensions = _resolve_dimensions_arg(args, require=True)
     prereg_path, prereg_ext = _resolve_general_prereg(args)
@@ -189,6 +207,7 @@ async def _run_general(args) -> dict:
             if getattr(args, "comparison_type", "preregistration") == "registered-report"
             else "preregistration"
         ),
+        on_thin_registration=_thin_registration_decider(getattr(args, "thin_registration", None)),
     )
     logger.info("Completed general comparison.")
     payload = result.model_dump()
@@ -198,13 +217,16 @@ async def _run_general(args) -> dict:
 
 async def _run_clinical(args) -> dict:
     dimensions = _resolve_dimensions_arg(args, require=False)
+    registration_file = getattr(args, "registration_file", None)
+    if not (args.registration_id or "").strip() and not registration_file:
+        raise ValueError("A clinical comparison needs --registration-id, --registration-file, or both.")
     logger.info(
         "Running clinical trial comparison for %s (dimensions=%s)",
-        args.registration_id,
+        args.registration_id or registration_file,
         "custom" if dimensions else "default",
     )
     result = await clinical_trial_comparison(
-        args.registration_id,
+        args.registration_id or "",
         args.paper,
         _normalized_suffix(args.paper),
         args.client,
@@ -213,8 +235,15 @@ async def _run_clinical(args) -> dict:
         append_previous_output=args.append_previous_output,
         reasoning_effort=args.reasoning_effort,
         num_voters=_resolve_num_voters(args),
+        registration_version=getattr(args, "registration_version", None),
+        registration_file_path=registration_file,
+        registration_file_ext=_normalized_suffix(registration_file) if registration_file else None,
     )
     logger.info("Completed clinical comparison.")
+    if result.registration and result.registration.get("version_label"):
+        # Say on stderr which registration version was compared (also in the
+        # JSON output under 'registration').
+        print(f"Registration: {result.registration['version_label']}", file=sys.stderr)
     return result.model_dump()
 
 
@@ -282,6 +311,11 @@ def _batch_row_namespace(args, row: dict[str, str]) -> argparse.Namespace:
         osf_url=get("osf_url"),
         paper=get("paper"),
         registration_id=get("registration_id"),
+        registration_version=get("registration_version"),
+        registration_file=get("registration_file"),
+        # A batch never prompts: 'ask' behaves as 'continue' unless a terminal is
+        # attached, so only an explicit 'stop' ends a row.
+        thin_registration="stop" if getattr(args, "thin_registration", None) == "stop" else "continue",
         dimensions_csv=get("dimensions_csv"),
         dimension_set=get("dimension_set"),
         client=args.client,
@@ -506,6 +540,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="OSF link to a registration or file to use as the preregistration (alternative to --preregistration; mirrors the web app's OSF source).",
     )
     general.add_argument(
+        "--thin-registration",
+        choices=["ask", "continue", "stop"],
+        default="ask",
+        help=(
+            "What to do when almost no text can be read from the registration (for example an OSF "
+            "stub whose content is held elsewhere). 'ask' (default) prompts on a terminal and "
+            "continues with a warning when there is none; 'continue' runs with the warning; "
+            "'stop' ends the run before any model is called."
+        ),
+    )
+    general.add_argument(
         "--paper",
         required=True,
         help="Path to the published paper file (.pdf/.docx/.txt/.html/.xml).",
@@ -641,9 +686,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     batch = subparsers.add_parser(
         "batch",
-        help="Run many comparisons from a manifest CSV (columns: type, preregistration, additional_preregistration (';'-separated paths), osf_url, paper, supplement (';'-separated paths), registration_id, dimensions_csv, dimension_set, experiment_number, label).",
+        help="Run many comparisons from a manifest CSV (columns: type, preregistration, additional_preregistration (';'-separated paths), osf_url, paper, supplement (';'-separated paths), registration_id, registration_version, registration_file, dimensions_csv, dimension_set, experiment_number, label).",
     )
     batch.add_argument("--manifest", required=True, help="CSV manifest, one run per row.")
+    batch.add_argument(
+        "--thin-registration",
+        choices=["ask", "continue", "stop"],
+        default="ask",
+        help=(
+            "What to do when almost no text can be read from the registration (for example an OSF "
+            "stub whose content is held elsewhere). 'ask' (default) prompts on a terminal and "
+            "continues with a warning when there is none (a batch never prompts); 'continue' runs with the warning; "
+            "'stop' ends the run before any model is called."
+        ),
+    )
     batch.add_argument("--output-dir", required=True, help="Directory for per-row outputs + batch_summary.json.")
     batch.add_argument(
         "--client",
@@ -671,8 +727,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     clinical.add_argument(
         "--registration-id",
-        required=True,
-        help="Clinical trial registration identifier: a ClinicalTrials.gov NCT number or an ISRCTN (e.g., ISRCTN17573805). For ISRCTN the version in force at recruitment start is reconstructed from the record's change notes.",
+        default=None,
+        help=(
+            "Trial registration identifier or link. Supported: ClinicalTrials.gov (NCT01234567), "
+            "ISRCTN (ISRCTN17573805), EudraCT / EU Clinical Trials Register (2004-000612-54, or "
+            "2004-000612-54/SE to pick a member-state record; default is the earliest-entered one), "
+            "CTIS (2022-500024-30-00), ANZCTR (ACTRN12620000445976) and ChiCTR (ChiCTR2000029308). "
+            "ANZCTR and ChiCTR are read from the WHO ICTRP mirror: the WHO data set only, as last "
+            "refreshed there. Required unless --registration-file is given."
+        ),
+    )
+    clinical.add_argument(
+        "--registration-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "A registry page you saved from a browser (HTML, or printed to PDF; TXT and DOCX also "
+            "work), used as the registration instead of fetching one. This is the way to compare the "
+            "full ANZCTR or ChiCTR record, or a historical version page from any registry. The "
+            "version compared is the one shown on the page, so --registration-version can't be "
+            "combined with it. With --registration-id, the ID must appear on the page."
+        ),
+    )
+    clinical.add_argument(
+        "--registration-version",
+        default="auto",
+        metavar="VERSION",
+        help=(
+            "Which version of the registration to compare: 'auto' (default; the version in force "
+            "when the study started), 'latest', 'first', a date YYYY-MM-DD (the version in force "
+            "on that date) or a version number counted from 1 as on the registry website. "
+            "ClinicalTrials.gov supports all of these; ISRCTN supports auto/latest/first/date "
+            "(reconstructed from the record's change notes); EudraCT, CTIS, ANZCTR and ChiCTR "
+            "give only the current record, so anything but auto/latest is refused."
+        ),
     )
     clinical.add_argument(
         "--paper",

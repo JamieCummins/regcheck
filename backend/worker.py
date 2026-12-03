@@ -14,8 +14,9 @@ from typing import Any
 
 from backend.core.config import get_settings
 from backend.core.redis import create_redis_client
-from backend.core.storage import get_s3_config, s3_delete_key, s3_download_to_path
+from backend.core.storage import get_s3_config, s3_download_to_path
 from backend.services.comparisons import (
+    ThinRegistrationError,
     animals_trial_comparison,
     clinical_trial_comparison,
     general_preregistration_comparison,
@@ -214,20 +215,6 @@ async def _ensure_s3_upload(cfg, path: str, key: str | None) -> None:
     await asyncio.to_thread(_download)
 
 
-async def _cleanup_s3_keys(cfg, keys: dict[str, Any] | None) -> None:
-    if cfg is None or not keys:
-        return
-
-    def _delete_all() -> None:
-        for value in keys.values():
-            if isinstance(value, str) and value.strip():
-                try:
-                    s3_delete_key(cfg, key=value.strip())
-                except Exception:
-                    continue
-
-    await asyncio.to_thread(_delete_all)
-
 
 async def _dispatch_job(job: dict[str, Any], redis_client) -> None:
     comparison_type = job.get("comparison_type")
@@ -275,6 +262,11 @@ async def _dispatch_job(job: dict[str, Any], redis_client) -> None:
                 reasoning_effort=job.get("reasoning_effort"),
                 selected_dimensions=job.get("selected_dimensions"),
                 append_previous_output=job.get("append_previous_output", False),
+                # Absent on jobs queued before version selection existed (= auto).
+                registration_version=job.get("registration_version"),
+                # A saved registry page, stored in the prereg upload slot.
+                registration_file_path=job.get("prereg_path") or None,
+                registration_file_ext=job.get("prereg_ext") or None,
             )
         elif comparison_type in ("general_preregistration", "registered_report"):
             prereg_path = job.get("prereg_path", "") or ""
@@ -319,6 +311,9 @@ async def _dispatch_job(job: dict[str, Any], redis_client) -> None:
                 experiment_number=job.get("experiment_number"),
                 experiment_text=job.get("experiment_text"),
                 comparison_context=("registered_report" if comparison_type == "registered_report" else "preregistration"),
+                # Nobody can be prompted here: the wizard asks before queueing, and an
+                # API client may ask for a near-empty registration to stop the run.
+                on_thin_registration=(lambda _warning: False) if job.get("thin_registration") == "stop" else None,
             )
         elif comparison_type == "animals_trials":
             await animals_trial_comparison(
@@ -357,6 +352,8 @@ async def _dispatch_job(job: dict[str, Any], redis_client) -> None:
             last = app_frames[-1]
             loc = f" [{Path(last.filename).name}:{last.lineno} in {last.name}]"
         status_msg = f"Worker error: {type(exc).__name__}: {exc}{loc}"[:480]
+        if isinstance(exc, ThinRegistrationError):
+            status_msg = str(exc)[:480]  # a requested stop, not a fault
         if task_id:
             try:
                 await redis_client.hset(

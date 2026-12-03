@@ -5,7 +5,6 @@ import io
 import json
 import logging
 import os
-import re
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -16,13 +15,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from ..core.rate_limit import comparison_rate_limit
 from ..core.storage import get_s3_config, guess_content_type, s3_upload_fileobj
 from ..services import reports as reports_service
-from ..services.documents import read_file
+from ..services.documents import read_file, thin_registration_threshold
 from ..services.llm import HOSTED_CLIENTS
-from ..services.isrctn import find_isrctn_id
+from ..services import registries, saved_registration
 from ..services.osf import extract_osf_guid, fetch_osf_preregistration
 
 router = APIRouter()
-_NCT_RE = re.compile(r"NCT\d{8}", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 # Sentinel: distinguishes "owner not supplied (use the session user)" from an
@@ -375,18 +373,38 @@ async def _safe_hset(redis_client, task_id: str, mapping: dict, retries: int = 2
         raise last_error
 
 
-def _validate_trial_registration_id(registration_id: str | None) -> None:
-    """A clinical comparison needs a ClinicalTrials.gov or ISRCTN identifier (or
-    a link containing one); the worker picks the registry from its form."""
+def _validate_trial_registration_id(
+    registration_id: str | None,
+    registration_version: str | None = None,
+    *,
+    has_registration_file: bool = False,
+) -> str:
+    """A clinical comparison needs an identifier (or a link containing one) from
+    a supported trial registry; the worker picks the registry from its form.
+    Also checks that the registry can serve the requested registration version.
+    With a saved registry page the identifier is optional and no version can be
+    requested (the page is the version). Returns the normalised version selector."""
+    if has_registration_file:
+        try:
+            saved_registration.check_version(registration_version)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if registration_id and registration_id.strip() and registries.detect_registry(registration_id) is None:
+            raise HTTPException(status_code=400, detail=registries.SUPPORTED_IDS_HINT)
+        return "auto"
     if not registration_id or not registration_id.strip():
         raise HTTPException(
-            status_code=400, detail="A ClinicalTrials.gov or ISRCTN link or ID is required for this option"
+            status_code=400, detail="A trial registration link or ID is required for this option"
         )
-    if not _NCT_RE.search(registration_id) and find_isrctn_id(registration_id) is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Enter a ClinicalTrials.gov ID (e.g. NCT01234567) or an ISRCTN ID (e.g. ISRCTN17573805).",
-        )
+    detected = registries.detect_registry(registration_id)
+    if detected is None:
+        raise HTTPException(status_code=400, detail=registries.SUPPORTED_IDS_HINT)
+    try:
+        selector = registries.parse_version_selector(registration_version)
+        registries.check_version_supported(detected[0], selector)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return str(selector)
 
 
 async def _queue_comparison(
@@ -399,6 +417,8 @@ async def _queue_comparison(
     append_previous_output: str | None,
     dimensions_data: str,
     registration_id: str | None = None,
+    registration_version: str | None = None,
+    registration_file: UploadFile | None = None,
     preregistration: UploadFile | None = None,
     osf_url: str | None = None,
     paper: UploadFile | None = None,
@@ -407,6 +427,7 @@ async def _queue_comparison(
     experiment_number: str | None = None,
     experiment_text: str | None = None,
     visibility: str | None = None,
+    thin_registration: str | None = None,
     owner_override: object = _UNSET,
     source: str = "ui",
 ) -> str:
@@ -447,45 +468,27 @@ async def _queue_comparison(
     # None), so guard on the filename rather than identity.
     if requires_paper and (paper is None or not (getattr(paper, "filename", "") or "").strip()):
         raise HTTPException(status_code=400, detail="Paper upload is required")
-    task_id = str(uuid.uuid4())
-    paper_path: str | None = None
-    paper_ext: str | None = None
-    paper_redis_key: str | None = None
-    prereg_redis_key: str | None = None
-    csv_redis_key: str | None = None
-
-    # Prefer durable object storage (S3) so worker dynos can always access uploads.
-    # Fall back to storing compressed blobs in Redis when S3 isn't configured.
-    s3_keys: dict[str, str | None] = {"paper": None, "prereg": None, "csv": None}
-    if requires_paper:
-        paper_path, paper_ext = await _save_upload(
-            upload_dir, paper, prefix=f"{task_id}_paper", max_bytes=MAX_UPLOAD_BYTES
-        )
-        # Validate the paper type at submit (the prereg is validated below). Otherwise
-        # an unsupported paper only fails later in the worker with a cryptic error.
-        if (paper_ext or "").lower() not in _SUPPORTED_DOC_EXTS:
-            Path(paper_path).unlink(missing_ok=True)
-            _validate_doc_ext(paper_ext, kind="paper")
-        paper_redis_key = f"upload:{task_id}:paper"
-        if get_s3_config() is not None:
-            s3_keys["paper"] = await _store_upload_to_s3(task_id, paper_path, label="paper")
-            try:
-                Path(paper_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-        else:
-            await _store_upload_to_redis(redis_client, paper_redis_key, paper_path, ttl_seconds=upload_ttl)
-            try:
-                Path(paper_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-
-    stored_prereg_path: str | None = None
-    prereg_ext: str | None = None
-    stored_csv_path: str | None = None
-
+    # Validate every input BEFORE anything is stored, so a rejected submission
+    # leaves no upload behind (in S3 there would be no report to clean it up).
+    _validate_doc_ext(_file_ext(paper.filename), kind="paper")
+    version_selector = "auto"
+    prereg_upload: UploadFile | None = None
+    prereg_prefix = "prereg"
+    csv_upload: UploadFile | None = None
     if comparison_type == "clinical_trials":
-        _validate_trial_registration_id(registration_id)
+        saved_pages = _non_empty_uploads(registration_file)
+        if saved_pages and _file_ext(saved_pages[0].filename) not in saved_registration.SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported registration file type. Save the registry page as HTML or print it to PDF (TXT and DOCX also work).",
+            )
+        version_selector = _validate_trial_registration_id(
+            registration_id, registration_version, has_registration_file=bool(saved_pages)
+        )
+        if saved_pages:
+            # A saved registry page rides in the prereg upload slot, so it is
+            # restored, retained for regeneration and cleaned up like any prereg.
+            prereg_upload, prereg_prefix = saved_pages[0], "registration"
     elif comparison_type in ("general_preregistration", "registered_report"):
         if osf_url and osf_url.strip():
             # Preregistration comes from an OSF link; validate it here and fetch
@@ -508,22 +511,7 @@ async def _queue_comparison(
                 detail="Unsupported preregistration file type. Upload a PDF, DOCX, TXT, HTML, or XML file, or paste an OSF link.",
             )
         else:
-            stored_prereg_path, prereg_ext = await _save_upload(
-                upload_dir, preregistration, prefix=f"{task_id}_prereg", max_bytes=MAX_UPLOAD_BYTES
-            )
-            prereg_redis_key = f"upload:{task_id}:prereg"
-            if get_s3_config() is not None:
-                s3_keys["prereg"] = await _store_upload_to_s3(task_id, stored_prereg_path, label="prereg")
-                try:
-                    Path(stored_prereg_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
-            else:
-                await _store_upload_to_redis(redis_client, prereg_redis_key, stored_prereg_path, ttl_seconds=upload_ttl)
-                try:
-                    Path(stored_prereg_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
+            prereg_upload = preregistration
     elif comparison_type == "animals_trials":
         if not registration_id or not registration_id.strip():
             raise HTTPException(status_code=400, detail="Registration ID is required for this option")
@@ -532,24 +520,51 @@ async def _queue_comparison(
                 status_code=400,
                 detail="CSV required for animals trials until API retrieval is implemented.",
             )
-        stored_csv_path, _ = await _save_upload(
-            upload_dir, registration_csv, prefix=f"{task_id}_registration", max_bytes=MAX_UPLOAD_BYTES
-        )
-        csv_redis_key = f"upload:{task_id}:csv"
-        if get_s3_config() is not None:
-            s3_keys["csv"] = await _store_upload_to_s3(task_id, stored_csv_path, label="registration")
-            try:
-                Path(stored_csv_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-        else:
-            await _store_upload_to_redis(redis_client, csv_redis_key, stored_csv_path, ttl_seconds=upload_ttl)
-            try:
-                Path(stored_csv_path).unlink(missing_ok=True)
-            except Exception:
-                pass
+        csv_upload = registration_csv
     else:
         raise HTTPException(status_code=400, detail="Unsupported comparison type")
+
+    task_id = str(uuid.uuid4())
+    # (slot, upload, temp-file prefix, S3 label). Every file is first written to
+    # local disk, which enforces the size limit, and only then stored durably: a
+    # file that is too large is refused before anything reaches S3 or Redis.
+    pending = [("paper", paper, "paper", "paper")]
+    if prereg_upload is not None:
+        pending.append(("prereg", prereg_upload, prereg_prefix, "prereg"))
+    if csv_upload is not None:
+        pending.append(("csv", csv_upload, "registration", "registration"))
+    local: dict[str, tuple[str, str]] = {}
+    upload_keys: dict[str, str | None] = {"paper": None, "prereg": None, "csv": None}
+    # Prefer durable object storage (S3) so worker dynos can always access uploads.
+    # Fall back to storing compressed blobs in Redis when S3 isn't configured.
+    s3_keys: dict[str, str | None] = {"paper": None, "prereg": None, "csv": None}
+    try:
+        for slot, upload, prefix, _label in pending:
+            local[slot] = await _save_upload(
+                upload_dir, upload, prefix=f"{task_id}_{prefix}", max_bytes=MAX_UPLOAD_BYTES
+            )
+        for slot, _upload, _prefix, label in pending:
+            upload_keys[slot] = f"upload:{task_id}:{slot}"
+            if get_s3_config() is not None:
+                s3_keys[slot] = await _store_upload_to_s3(task_id, local[slot][0], label=label)
+            else:
+                await _store_upload_to_redis(
+                    redis_client, upload_keys[slot], local[slot][0], ttl_seconds=upload_ttl
+                )
+    finally:
+        # The worker restores its own copies; the request's temp files go either way.
+        for path, _ext in local.values():
+            try:
+                Path(path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    paper_path, paper_ext = local["paper"]
+    stored_prereg_path, prereg_ext = local.get("prereg", (None, None))
+    stored_csv_path = local["csv"][0] if "csv" in local else None
+    paper_redis_key, prereg_redis_key, csv_redis_key = (
+        upload_keys["paper"], upload_keys["prereg"], upload_keys["csv"]
+    )
 
     # Ownership + retention: signed-in users own a persistent report (their
     # chosen visibility); anonymous runs are public and auto-delete on a short
@@ -593,6 +608,7 @@ async def _queue_comparison(
             "multiple_experiments": _bool_from_yes(multiple_experiments),
             "experiment_number": (experiment_number or "").strip() or None,
             "dimensions": dimension_names,
+            **({"registration_version": version_selector} if comparison_type == "clinical_trials" else {}),
         }),
     }
     try:
@@ -655,8 +671,10 @@ async def _queue_comparison(
         job_payload.update(
             {
                 "registration_id": registration_id,
+                "registration_version": version_selector,
                 "paper_path": paper_path,
                 "paper_ext": paper_ext,
+                **({"prereg_path": stored_prereg_path, "prereg_ext": prereg_ext or ""} if stored_prereg_path else {}),
             }
         )
     elif comparison_type in ("general_preregistration", "registered_report"):
@@ -671,6 +689,7 @@ async def _queue_comparison(
                 "multiple_experiments": multiple_experiments_flag,
                 "experiment_number": experiment_number,
                 "experiment_text": experiment_text,
+                **({"thin_registration": "stop"} if (thin_registration or "").strip().lower() == "stop" else {}),
             }
         )
     else:
@@ -711,13 +730,7 @@ def _preflight_min_chars() -> int:
     """Below this many extractable characters, a registration is treated as
     "thin" and the wizard warns (but never blocks). Env-tunable so it can be
     calibrated against real OSF stubs in production without a redeploy."""
-    raw = (os.getenv("PREFLIGHT_MIN_REGISTRATION_CHARS") or "").strip()
-    if not raw:
-        return 400
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 400
+    return thin_registration_threshold()
 
 
 @router.post("/preflight/registration")
@@ -725,11 +738,13 @@ async def preflight_registration(
     request: Request,
     prereg_source: str = Form("upload"),
     osf_url: str | None = Form(None),
-    preregistration: UploadFile | None = File(None),
+    preregistration: list[UploadFile] | None = File(None),
 ):
     """Cheap pre-submit probe of how much text we can extract from the chosen
     registration, so the wizard can WARN (not block) when it is near-empty —
     e.g. an OSF *registry* link whose substantive content is an attached file.
+    Several uploaded files are judged together, as they are combined into one
+    registration on submit.
 
     Best-effort by design: on any resolution/parse problem we return
     ``ok: false`` and the wizard proceeds to a normal submit (the worker stays
@@ -742,38 +757,62 @@ async def preflight_registration(
     osf_link = (osf_url or "").strip()
 
     cleanup: list[str] = []
+    uploads = _non_empty_uploads(preregistration)
     try:
         if source == "osf" or osf_link:
             if not osf_link:
                 return JSONResponse({"ok": False, "reason": "no_osf_url"})
             try:
-                path, ext = await asyncio.to_thread(fetch_osf_preregistration, osf_link, upload_dir)
+                path, ext = await asyncio.to_thread(fetch_osf_preregistration, osf_link, dest_dir=upload_dir)
             except Exception as exc:  # network / unresolved / unsupported file
                 logger.info("preflight OSF resolution failed", exc_info=exc)
                 return JSONResponse({"ok": False, "reason": "osf_unresolved"})
             cleanup.append(path)
             probe_source = "osf"
-        elif preregistration is not None and (getattr(preregistration, "filename", "") or "").strip():
-            if _file_ext(preregistration.filename) not in _SUPPORTED_DOC_EXTS:
+            documents = [(path, ext)]
+        elif uploads:
+            # Same limits as a real submission (which rejects these with an
+            # error); here they just mean "can't probe, submit normally".
+            if len(uploads) > MAX_UPLOAD_FILES:
+                return JSONResponse({"ok": False, "reason": "too_many_files"})
+            if any(_file_ext(upload.filename) not in _SUPPORTED_DOC_EXTS for upload in uploads):
                 return JSONResponse({"ok": False, "reason": "unsupported_type"})
-            path, ext = await _save_upload(
-                upload_dir, preregistration, prefix=f"preflight_{uuid.uuid4()}_prereg", max_bytes=MAX_UPLOAD_BYTES
-            )
-            cleanup.append(path)
+            documents = []
+            combined_bytes = 0
+            for upload in uploads:
+                path, ext = await _save_upload(
+                    upload_dir, upload, prefix=f"preflight_{uuid.uuid4()}_prereg", max_bytes=MAX_UPLOAD_BYTES
+                )
+                cleanup.append(path)
+                documents.append((path, ext))
+                combined_bytes += Path(path).stat().st_size
+                if len(uploads) > 1 and combined_bytes > MAX_COMBINED_UPLOAD_BYTES:
+                    return JSONResponse({"ok": False, "reason": "too_large"})
             probe_source = "upload"
         else:
             # Nothing probe-able here (e.g. ClinicalTrials.gov, or no input yet).
             return JSONResponse({"ok": False, "reason": "no_input"})
 
-        try:
-            text = await asyncio.to_thread(read_file, path, ext)
-        except Exception as exc:
-            logger.info("preflight text extraction failed", exc_info=exc)
-            return JSONResponse({"ok": False, "reason": "parse_failed"})
+        chars = 0
+        for path, ext in documents:
+            try:
+                text = await asyncio.to_thread(read_file, path, ext)
+            except Exception as exc:
+                logger.info("preflight text extraction failed", exc_info=exc)
+                return JSONResponse({"ok": False, "reason": "parse_failed"})
+            chars += len((text or "").strip())
+            if chars >= threshold:
+                break  # enough text already; no need to read the rest
 
-        chars = len((text or "").strip())
         return JSONResponse(
-            {"ok": True, "chars": chars, "threshold": threshold, "thin": chars < threshold, "source": probe_source}
+            {
+                "ok": True,
+                "chars": chars,
+                "threshold": threshold,
+                "thin": chars < threshold,
+                "source": probe_source,
+                "files": len(documents),
+            }
         )
     finally:
         for stale in cleanup:
@@ -807,7 +846,7 @@ async def compare_post(
     # (ClinicalTrials.gov or ISRCTN, told apart by the ID), or an OSF link.
     # (clinical_registration kept for backward compatibility.)
     source = (prereg_source or "upload").strip().lower()
-    is_clinical = source in ("clinical", "isrctn") or _bool_from_yes(clinical_registration)
+    is_clinical = source in ("clinical", "isrctn", "registry") or _bool_from_yes(clinical_registration)
     is_rr = (comparison_mode or "").strip().lower() == "registered_report"
     comparison_type: ComparisonType = (
         "clinical_trials"

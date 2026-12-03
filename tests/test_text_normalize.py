@@ -1,4 +1,4 @@
-from backend.services.text_normalize import decode_bytes, normalize_text, decode_and_normalize
+from backend.services.text_normalize import decode_bytes, normalize_text
 
 
 def test_decode_bytes_utf8_and_bom():
@@ -37,7 +37,6 @@ def test_normalize_is_idempotent_and_empty_safe():
     assert normalize_text(normalize_text(sample)) == normalize_text(sample)
     assert normalize_text("") == ""
     assert decode_bytes(b"") == ""
-    assert decode_and_normalize(b"") == ""
 
 
 def test_normalize_collapses_blank_line_ladders_and_trailing_spaces():

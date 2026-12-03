@@ -136,6 +136,12 @@
             </div>
         </header>
 
+        {# Filled in by report.js from settings.registration_warning (a registration with almost no text). #}
+        <div id="report-registration-warning" class="d-none" role="alert" style="margin:0 auto 1.1rem; max-width:1100px; padding:.85rem 1.1rem; border:1px solid rgba(214,158,46,.5); border-left:4px solid #d69e2e; border-radius:.5rem; background:rgba(214,158,46,.12); font-size:.92rem; line-height:1.5;">
+            <strong id="report-registration-warning-title"></strong>
+            <span id="report-registration-warning-message"></span>
+        </div>
+
         {% if multi_study_isolation in ("failed", "fallback_full_text", "label_not_found_full_text") %}
         <div role="alert" style="margin:0 auto 1.1rem; max-width:1100px; padding:.85rem 1.1rem; border:1px solid rgba(214,158,46,.5); border-left:4px solid #d69e2e; border-radius:.5rem; background:rgba(214,158,46,.12); font-size:.92rem; line-height:1.5;">
             <strong>Multi-study isolation didn't run.</strong>

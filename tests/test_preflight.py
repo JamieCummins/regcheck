@@ -17,7 +17,7 @@ def _client(tmp_path: Path) -> TestClient:
 
 
 def _long_text() -> str:
-    return ("This preregistration specifies hypotheses, sample size, and analysis plan. " * 12).strip()
+    return ("This preregistration specifies hypotheses, sample size, and analysis plan. " * 40).strip()
 
 
 def test_preflight_upload_with_text_is_not_thin(tmp_path):
@@ -74,7 +74,7 @@ def test_preflight_osf_thin_registry_stub(tmp_path, monkeypatch):
     stub = tmp_path / "osf_stub.txt"
     stub.write_text("Title only", encoding="utf-8")
 
-    def fake_fetch(url, dest_dir):
+    def fake_fetch(url, *, dest_dir):  # keyword-only, like the real function
         return str(stub), ".txt"
 
     monkeypatch.setattr(comparisons, "fetch_osf_preregistration", fake_fetch)
@@ -102,3 +102,40 @@ def test_preflight_osf_resolution_failure_is_soft(tmp_path, monkeypatch):
     body = resp.json()
     assert body["ok"] is False
     assert body["reason"] == "osf_unresolved"
+
+
+def test_preflight_judges_several_files_together(tmp_path):
+    client = _client(tmp_path)
+
+    def probe(*contents):
+        files = [
+            ("preregistration", (f"part{i}.txt", text.encode("utf-8"), "text/plain"))
+            for i, text in enumerate(contents)
+        ]
+        return client.post("/preflight/registration", data={"prereg_source": "upload"}, files=files).json()
+
+    # Two stubs are still thin, and their text is counted together.
+    body = probe("Title only", "See attached")
+    assert body["ok"] is True and body["thin"] is True
+    assert body["files"] == 2 and body["chars"] == len("Title only") + len("See attached")
+
+    # A cover page next to a full plan is not thin, whichever comes first.
+    assert probe("Cover page", _long_text())["thin"] is False
+    assert probe(_long_text(), "Cover page")["thin"] is False
+
+    # One unsupported file means the probe steps aside (the submit will reject it).
+    files = [
+        ("preregistration", ("plan.txt", _long_text().encode("utf-8"), "text/plain")),
+        ("preregistration", ("notes.rtf", b"x", "application/rtf")),
+    ]
+    body = client.post("/preflight/registration", data={"prereg_source": "upload"}, files=files).json()
+    assert body == {"ok": False, "reason": "unsupported_type"}
+    assert not list(tmp_path.glob("preflight_*"))  # temp copies are removed
+
+
+def test_preflight_too_many_files_steps_aside(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparisons, "MAX_UPLOAD_FILES", 2)
+    client = _client(tmp_path)
+    files = [("preregistration", (f"p{i}.txt", b"text", "text/plain")) for i in range(3)]
+    body = client.post("/preflight/registration", data={"prereg_source": "upload"}, files=files).json()
+    assert body == {"ok": False, "reason": "too_many_files"}

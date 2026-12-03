@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import uuid
 import xml.etree.ElementTree as ElementTree
@@ -59,6 +60,22 @@ def convert_txt_to_pdf(txt_path: str) -> str:
     rect = fitz.Rect(margin, margin, page_width - margin, page_height - margin)
 
     doc = fitz.open()
+    # Fit is measured on throwaway pages: text written to a page stays there, so
+    # probing on the real page would print every trial prefix on top of the last
+    # (the text then reads back many times over).
+    scratch = fitz.open()
+
+    def _fits(candidate: str) -> bool:
+        probe = scratch.new_page(width=page_width, height=page_height)
+        try:
+            overflow = probe.insert_textbox(
+                rect, candidate, fontsize=font_size, fontname="helv",
+                lineheight=1.35, color=(0, 0, 0),
+            )
+        finally:
+            scratch.delete_page(probe.number)
+        return not (isinstance(overflow, (int, float)) and overflow < 0)
+
     try:
         remaining = text
         if not remaining:
@@ -75,16 +92,11 @@ def convert_txt_to_pdf(txt_path: str) -> str:
             lo, hi, best = 1, len(remaining), 1
             while lo <= hi:
                 mid = (lo + hi) // 2
-                page.clean_contents()
-                overflow = page.insert_textbox(
-                    rect, remaining[:mid], fontsize=font_size, fontname="helv",
-                    lineheight=1.35, color=(0, 0, 0),
-                )
-                if isinstance(overflow, (int, float)) and overflow < 0:
-                    hi = mid - 1
-                else:
+                if _fits(remaining[:mid]):
                     best = mid
                     lo = mid + 1
+                else:
+                    hi = mid - 1
             if best < len(remaining):
                 window = remaining[:best]
                 for sep in ("\n\n", "\n", " "):
@@ -92,7 +104,6 @@ def convert_txt_to_pdf(txt_path: str) -> str:
                     if pos >= int(best * 0.5):
                         best = pos + len(sep)
                         break
-            page.clean_contents()
             page.insert_textbox(
                 rect, remaining[:best].strip(), fontsize=font_size,
                 fontname="helv", lineheight=1.35, color=(0, 0, 0),
@@ -107,6 +118,7 @@ def convert_txt_to_pdf(txt_path: str) -> str:
         return str(output_path)
     finally:
         doc.close()
+        scratch.close()
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -338,3 +350,37 @@ def _normalize_whitespace(text: str, *, drop_page_numbers: bool = True) -> str:
     # Keep at most double newlines to preserve some paragraph structure
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def thin_registration_threshold() -> int:
+    """Below this many extractable characters a registration is treated as
+    "thin": too little text to be the plan itself (typically a stub whose
+    content sits in an attached file or on another page). Env-tunable so it can
+    be calibrated in production without a redeploy; 0 turns the check off."""
+    raw = (os.getenv("PREFLIGHT_MIN_REGISTRATION_CHARS") or "").strip()
+    try:
+        return max(0, int(raw)) if raw else 1000
+    except ValueError:
+        return 1000
+
+
+def thin_registration_warning(text: str | None) -> dict | None:
+    """A warning to attach to a report whose registration text is thin, or None.
+    The comparison still runs (nothing is blocked); the report says plainly that
+    its verdicts rest on almost no registration text."""
+    chars = len((text or "").strip())
+    threshold = thin_registration_threshold()
+    if chars >= threshold:
+        return None
+    return {
+        "code": "thin_registration",
+        "chars": chars,
+        "threshold": threshold,
+        "title": "Very little registration text was found",
+        "message": (
+            f"Only {chars:,} characters of text could be read from the registration, which is too "
+            "little to be the plan itself. The verdicts in this report rest on that text alone and "
+            "should not be relied on. The registration's content is probably in an attached file or "
+            "on a linked page: upload that document as the registration and run the comparison again."
+        ),
+    }

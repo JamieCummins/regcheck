@@ -152,6 +152,10 @@ python -m backend.cli clinical \
   --output-format csv \
   --output result.csv
 ```
+`--registration-id` takes a ClinicalTrials.gov (`NCT01234567`), ISRCTN (`ISRCTN17573805`), EudraCT (`2004-000612-54`, or `2004-000612-54/SE` for one member state's record), CTIS (`2022-500024-30-00`), ANZCTR (`ACTRN12620000445976`) or ChiCTR (`ChiCTR2000029308`) identifier or link. `--registration-version` picks the registration version: `auto` (default, the version in force when the study started), `latest`, `first`, a date `YYYY-MM-DD`, or a version number counted from 1 as on the registry website. ClinicalTrials.gov supports all of these; ISRCTN supports `auto`, `latest`, `first` and a date; EudraCT and CTIS publish only the current record. ANZCTR and ChiCTR are read from the WHO ICTRP mirror (the WHO data set only, as last refreshed there, current record only), because neither registry can be read by a program.
+
+`--registration-file` supplies the registration as a registry page you saved from a browser (HTML, or printed to PDF) instead of fetching one. Use it for the full ANZCTR or ChiCTR record, or for a historical version page from any registry. The version compared is the one shown on the page, so it can't be combined with `--registration-version`; `--registration-id` is then optional, and if given must appear on the page.
+
 To override default dimensions, add `--dimensions-csv custom_dimensions.csv`.
 
 Animals (PCT) trial vs paper (CSV required until API is available):

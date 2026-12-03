@@ -141,12 +141,20 @@ async def task_status(request: Request, task_id: str):
             value = _decode(data.get(key))
             if value:
                 parsed_settings[key] = value
-        # ISRCTN runs: how the registration in force at recruitment start was
-        # reconstructed (per-field recovery tiers), written by the worker.
+        # Trial-registry runs: which registry and registration version were
+        # compared and, for ISRCTN, how each field was reconstructed (per-field
+        # recovery tiers). Written by the worker.
         recovery_raw = _decode(data.get("registration_recovery"))
         if recovery_raw:
             try:
                 parsed_settings["registration_recovery"] = json.loads(recovery_raw)
+            except (json.JSONDecodeError, TypeError):  # pragma: no cover - defensive
+                pass
+        # A registration with almost no text: shown as a notice above the report.
+        warning_raw = _decode(data.get("registration_warning"))
+        if warning_raw:
+            try:
+                parsed_settings["registration_warning"] = json.loads(warning_raw)
             except (json.JSONDecodeError, TypeError):  # pragma: no cover - defensive
                 pass
 
@@ -272,6 +280,3 @@ async def result(request: Request, task_id: str):
     return templates.TemplateResponse(request, "result.html", {**base_context, "result": []})
 
 
-@router.post("/append_result/{task_id}")
-async def append_result(task_id: str, request: Request):
-    return JSONResponse({"message": "Appending results is no longer supported."})

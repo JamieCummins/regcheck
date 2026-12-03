@@ -273,7 +273,7 @@ async def test_clinical_comparison_reads_isrctn_reconstruction(tmp_path, monkeyp
     xml = _record(primary=CHAIN, start="2021-01-01")
     real = isrctn.extract_nested_trial_with_metadata
     monkeypatch.setattr(
-        comparisons.isrctn, "extract_nested_trial_with_metadata",
+        isrctn, "extract_nested_trial_with_metadata",
         lambda i: real(i, xml_fetcher=lambda _: xml),
     )
 

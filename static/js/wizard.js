@@ -551,7 +551,7 @@
             return comparisonSelect ? comparisonSelect.value : "upload";
         }
 
-        // ISRCTN shares the trial-registry input; the backend tells the
+        // Every trial registry shares one input; the backend tells the
         // registries apart by the identifier.
         const REGISTRY_COPY = {
             clinical: {
@@ -564,12 +564,19 @@
                 placeholder: "ISRCTN17573805",
                 note: "Enter an ISRCTN identifier or URL. ISRCTN keeps no version history, so the version in force at recruitment start is reconstructed from the record's change notes.",
             },
+            registry: {
+                label: "Trial registry ID or link",
+                placeholder: "2004-000612-54",
+                note: "Enter a EudraCT number (2004-000612-54), an EU CT number from CTIS (2022-500024-30-00), an ANZCTR ID (ACTRN12620000445976) or a ChiCTR ID (ChiCTR2000029308). These registries give only the current record, not the version in force when the study started. ANZCTR and ChiCTR are read from the WHO ICTRP copy, which holds fewer fields and can be out of date; the report states its date.",
+            },
         };
+        const isRegistrySource = (source) => Object.prototype.hasOwnProperty.call(REGISTRY_COPY, source);
+        const REGISTRY_OPTIONS = Object.keys(REGISTRY_COPY).map((key) => `option[value="${key}"]`).join(", ");
         const registrationLabel = document.getElementById("registration_id_label");
         const registrationNote = document.getElementById("registration_id_note");
 
         function setPreregSource(source) {
-            const isClinical = source === "clinical" || source === "isrctn";
+            const isClinical = isRegistrySource(source);
             const isOsf = source === "osf";
             const copy = REGISTRY_COPY[source];
             if (copy) {
@@ -598,7 +605,7 @@
             const paperOk = FLOW === "quality" || (paperFileInput && paperFileInput.files.length > 0);
             const source = selectedSource();
             let ready;
-            if (source === "clinical" || source === "isrctn") {
+            if (isRegistrySource(source)) {
                 ready = registrationInput && registrationInput.value.trim().length > 0 && paperOk;
             } else if (source === "osf") {
                 ready = osfUrlInput && osfUrlInput.value.trim().length > 0 && paperOk;
@@ -703,14 +710,14 @@
                 if (heading) heading.textContent = rr ? "Where is your Stage 1 manuscript?" : "Where is your preregistration?";
                 if (sub) sub.textContent = rr
                     ? "Upload files or paste a link to the Open Science Framework."
-                    : "Upload files, provide a ClinicalTrials.gov or ISRCTN identifier, or paste a link to the Open Science Framework.";
+                    : "Upload files, provide a trial registry identifier, or paste a link to the Open Science Framework.";
                 if (srcLabel) srcLabel.textContent = rr ? "Stage 1 source" : "Preregistration source";
             }
             if (comparisonSelect) {
-                comparisonSelect.querySelectorAll('option[value="clinical"], option[value="isrctn"]').forEach((option) => {
+                comparisonSelect.querySelectorAll(REGISTRY_OPTIONS).forEach((option) => {
                     option.hidden = rr;
                 });
-                if (rr && (comparisonSelect.value === "clinical" || comparisonSelect.value === "isrctn")) {
+                if (rr && isRegistrySource(comparisonSelect.value)) {
                     comparisonSelect.value = "upload";
                     setPreregSource(selectedSource());
                 }
@@ -768,7 +775,7 @@
             closeThinModal();
             const chars = (result && typeof result.chars === "number") ? result.chars : 0;
             const hint = source === "osf"
-                ? "If your OSF link points to a registration page whose actual content is an attached file (e.g. a PDF), go back and paste the direct link to that file instead of the general project link."
+                ? "We read the registration's form, its wiki and its attached documents. If the plan is in a file somewhere else on OSF (for example in the project rather than the registration), go back and paste the direct link to that file."
                 : "If this is a scanned PDF, its text may not be extractable — try a text-based PDF, DOCX, or TXT.";
             const overlay = document.createElement("div");
             overlay.id = "preflight-thin-modal";
@@ -779,7 +786,7 @@
             overlay.innerHTML =
                 '<div class="rc-modal">' +
                 '  <h2 class="rc-modal__title" id="preflight-thin-title">Very little text found in your registration</h2>' +
-                '  <p class="rc-modal__body">We could only extract about <strong>' + chars + ' characters</strong> from your registration. ' + hint + '</p>' +
+                '  <p class="rc-modal__body">We could only extract about <strong>' + chars + ' characters</strong> from your registration' + (result && result.files > 1 ? ' (all ' + result.files + ' files together)' : '') + '. ' + hint + '</p>' +
                 '  <p class="rc-modal__body">You can run the comparison anyway, but with so little registration text the results may be unreliable.</p>' +
                 '  <div class="rc-modal__actions">' +
                 '    <button type="button" class="btn btn-secondary" data-preflight="back">Go back and fix</button>' +
@@ -807,8 +814,10 @@
                 if (source === "osf") {
                     fd.append("osf_url", (osfUrlInput && osfUrlInput.value.trim()) || "");
                 } else {
-                    const file = preregFileInput && preregFileInput.files && preregFileInput.files[0];
-                    if (file) fd.append("preregistration", file);
+                    // Every selected file: several are combined into one registration
+                    // on submit, so they are judged together.
+                    const files = (preregFileInput && preregFileInput.files) ? Array.from(preregFileInput.files) : [];
+                    files.forEach((file) => fd.append("preregistration", file));
                 }
                 const resp = await fetch("/preflight/registration", { method: "POST", body: fd });
                 if (resp.ok) result = await resp.json();
@@ -845,9 +854,6 @@
                 if (preflightAcknowledged) return;
                 const source = selectedSource();
                 if (source !== "osf" && source !== "upload") return;
-                // Skip the thin-parse probe when several registration files are
-                // combined — it only probes one file, so the signal would be misleading.
-                if (source === "upload" && preregFileInput && preregFileInput.files.length > 1) return;
                 event.preventDefault();
                 runRegistrationPreflight(source);
             });

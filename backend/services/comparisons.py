@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError, field_validator
 
 from .documents import (
+    thin_registration_warning,
     DOCUMENT_SEPARATOR_RE,
     clean_document_text,
     extract_text_from_docx,
@@ -42,57 +43,43 @@ from .evidence import (
     build_json_evidence_source,
     build_text_evidence_source,
 )
-from .pdf_parsers import extract_pdf_text, pdf2dpt, pdf2grobid
+from .pdf_parsers import extract_pdf_text
 from .text_normalize import decode_bytes
 from .report_artifacts import (
     store_manifest,
     store_source_artifacts,
     verify_manifest_artifacts,
 )
-from . import isrctn
+from . import registries, saved_registration
+from .registry_versions import parse_version_selector
 from .trials import extract_nct_id, extract_nested_trial_with_metadata
 from .llm import (
-    DEFAULT_CLAUDE_MODEL,
-    DEFAULT_DEEPSEEK_MODEL,
-    DEFAULT_OPENAI_MODEL,
-    DEFAULT_QWEN_MODEL,
     _OPENAI_CLIENTS,
     _claude_chat,
     _claude_max_tokens,
     _claude_model,
-    _claude_response_text,
     _claude_structured,
     _deepseek_model,
     _env_int,
     _env_str,
     _extract_json_payload,
-    _is_provider_auth_error,
     _message_content_to_text,
     _normalize_reasoning_effort_value,
     _openai_chat_json,
     _openai_chat_text,
-    _openai_error_param,
-    _openai_experiment_model,
     _openai_family_model,
-    _openai_model,
     _gpustack_chat,
     _gpustack_model,
     _qwen_chat,
     _qwen_model,
-    _raise_provider_auth_error,
-    _split_system_for_anthropic,
     _strip_deepseek_reasoning,
-    get_claude_client,
     get_deepseek_client,
-    get_gpustack_client,
-    get_groq_openai_client,
     get_openai_client,
 )
 from . import cost_tracking, study_labels
 from .dimensions import (
     CLINICAL_DEFAULT_DIMENSIONS,
     PRECLINICAL_DEFAULT_DIMENSIONS,
-    _normalize_selected_dimensions,
     _resolve_dimensions,
     append_rr_addons,
 )
@@ -233,6 +220,10 @@ class ComparisonItem(BaseModel):
         return str(v)
 
 
+class ThinRegistrationError(ValueError):
+    """The registration has almost no text and the caller chose not to run on it."""
+
+
 class ComparisonResult(BaseModel):
     items: list[ComparisonItem]
     # Live token/cost estimate for the run (see cost_tracking); optional so old
@@ -252,6 +243,13 @@ class ComparisonResult(BaseModel):
     # short matched snippets. None for flows that don't run the detection.
     paper_references_supplement: bool | None = None
     paper_supplement_mentions: list[str] | None = None
+    # Trial-registry runs: which registry and registration version were compared
+    # (``registries.registration_disclosure``). None for other flows.
+    registration: dict[str, Any] | None = None
+    # Problems with the inputs that make the verdicts unreliable (currently:
+    # "thin_registration", a registration with almost no text). Each is
+    # ``{"code", "title", "message", ...}``. None when there is nothing to flag.
+    warnings: list[dict[str, Any]] | None = None
 
 
 class _ComparisonResponseSchema(BaseModel):
@@ -1314,7 +1312,13 @@ async def general_preregistration_comparison(
     isolation_passes: int = 1,
     comparison_context: ComparisonContext = "preregistration",
     supplement_paths: list[str] | None = None,
+    on_thin_registration: Callable[[dict[str, Any]], bool] | None = None,
 ) -> ComparisonResult:
+    """``on_thin_registration`` is asked what to do when the registration has
+    almost no text (it receives the warning; see ``thin_registration_warning``):
+    True runs the comparison with the warning attached, False stops it with
+    ``ThinRegistrationError`` before any model is called. Without it the
+    comparison runs."""
     cost_tracking.start_run()  # live per-run token/cost accounting
     processed_count = 0
     if prereg_ext == ".pdf":
@@ -1352,6 +1356,19 @@ async def general_preregistration_comparison(
             raise ValueError(
                 f"Couldn't read the preregistration ('{prereg_ext or 'unknown'}'): {exc}"
             ) from exc
+    # A registration with almost no text (e.g. an OSF stub whose content is held
+    # elsewhere): the caller decides whether to go on, before anything is spent.
+    thin_warning = (
+        thin_registration_warning(preregistration_input)
+        if isinstance(preregistration_input, str) and comparison_context == "preregistration"
+        else None
+    )
+    if thin_warning and on_thin_registration is not None and not on_thin_registration(thin_warning):
+        raise ThinRegistrationError(
+            f"Stopped: only {thin_warning['chars']:,} characters of text could be read from the "
+            "registration, which is too little to compare. If its content is in an attached file or "
+            "on a linked page, supply that document as the registration."
+        )
     try:
         paper_input = read_file_as_pdf(paper_path, paper_ext)
     except Exception as exc:
@@ -1406,6 +1423,18 @@ async def general_preregistration_comparison(
         raise
 
     result_obj = ComparisonResult(items=[])
+    # Running on a thin registration: the report says so up front.
+    if thin_warning:
+        result_obj.warnings = [thin_warning]
+        logger.warning(
+            "Registration text is thin (%d characters)", thin_warning["chars"], extra={"task_id": task_id}
+        )
+    if task_id and redis_client:
+        # Written empty when there is nothing to flag, so a regenerated report
+        # doesn't keep a warning from its previous run.
+        await redis_client.hset(
+            task_id, mapping={"registration_warning": json.dumps(thin_warning) if thin_warning else ""}
+        )
     # Detected on the paper itself, before any supplied supplement is appended.
     supplement_mentions = detect_supplement_references(extracted_paper_sections)
     result_obj.paper_references_supplement = bool(supplement_mentions)
@@ -1885,16 +1914,10 @@ async def general_preregistration_comparison(
     return result_obj
 
 
-def _recovery_disclosure(metadata: dict[str, Any]) -> dict[str, Any]:
-    """The part of an ISRCTN reconstruction shown in the report's settings."""
-    keys = ("registry", "isrctn_id", "registration_date", "start_date", "last_updated", "prospective", "source")
-    return {
-        **{k: metadata.get(k) for k in keys},
-        "fields": [
-            {"field": f.get("field"), "tier": f.get("tier"), "reason": f.get("reason")}
-            for f in metadata.get("fields") or []
-        ],
-    }
+def _recovery_disclosure(metadata: dict[str, Any], registration_id: str = "") -> dict[str, Any]:
+    """The part of a registry fetch shown in the report's settings: registry,
+    version compared and, for ISRCTN, each field's recovery tier."""
+    return registries.registration_disclosure(metadata, registration_id)
 
 
 async def clinical_trial_comparison(
@@ -1915,31 +1938,83 @@ async def clinical_trial_comparison(
     append_previous_output: bool = False,
     reasoning_effort: str | None = None,
     num_voters: int = 1,
+    registration_version: str | None = None,
+    registration_file_path: str | None = None,
+    registration_file_ext: str | None = None,
 ) -> ComparisonResult:
+    """Compare a trial-registry record (ClinicalTrials.gov, ISRCTN, EudraCT,
+    CTIS, ANZCTR or ChiCTR, told apart by ``registration_id``) to a paper.
+    ``registration_version`` picks the registration version (see
+    ``registry_versions``); the default is the version in force when the study
+    started, where the registry keeps one. ``registration_file_path`` supplies
+    the record as a registry page saved from a browser instead of fetching it
+    (see ``saved_registration``); ``registration_id`` is then optional."""
     cost_tracking.start_run()  # live per-run token/cost accounting
     logger.info("Started clinical trial comparison", extra={"task_id": task_id})
     trial_metadata: dict[str, Any] = {}
-    isrctn_id = isrctn.find_isrctn_id(registration_id) if trial_fetcher is None else None
-    if isrctn_id:
-        # ISRCTN keeps no version history; the registration in force at
-        # recruitment start is reconstructed from the record's change notes.
-        nested_trial, trial_metadata = await asyncio.to_thread(
-            isrctn.extract_nested_trial_with_metadata, isrctn_id
+    registration_info: dict[str, Any] | None = None
+    version_selector = parse_version_selector(registration_version)
+    saved_page_text: str | None = None
+    nested_trial: dict[str, dict[str, str]] = {}
+    detected = registries.detect_registry(registration_id) if trial_fetcher is None else None
+    if nct_extractor is not None and (detected is None or detected[0] == "clinicaltrials.gov"):
+        # A caller-supplied extractor decides the ClinicalTrials.gov id.
+        detected = ("clinicaltrials.gov", nct_extractor(registration_id))
+    if trial_fetcher is not None:
+        # Injected registration (tests, offline runs): no registry is contacted.
+        registry_label = "ClinicalTrials.gov Registration"
+        nested_trial = trial_fetcher((nct_extractor or extract_nct_id)(registration_id))
+    elif registration_file_path:
+        # The registration is a registry page the user saved; nothing is fetched.
+        if redis_client and task_id:
+            await redis_client.hset(task_id, mapping={"status": "Reading the saved registration page"})
+        saved_page_text, trial_metadata = await asyncio.to_thread(
+            saved_registration.read_saved_registration,
+            registration_file_path,
+            registration_file_ext,
+            registration_id=registration_id,
+            version=version_selector,
         )
-        registry_label = "ISRCTN Registration"
+        registration_info = _recovery_disclosure(trial_metadata, trial_metadata.get("registration_id") or "")
+        registry_label = f"{registration_info['registry_label']} Registration"
+        logger.info(
+            "Read saved trial registration: %s",
+            registration_info.get("version_label"),
+            extra={"task_id": task_id},
+        )
+        if redis_client and task_id:
+            await redis_client.hset(task_id, mapping={"registration_recovery": json.dumps(registration_info)})
+    else:
+        if detected is None:
+            raise ValueError(
+                "Unable to find a supported trial registration identifier in the input. "
+                + registries.SUPPORTED_IDS_HINT
+            )
+        registry, canonical_id = detected
+        registry_label = f"{registries.REGISTRY_LABELS[registry]} Registration"
         if redis_client and task_id:
             await redis_client.hset(
-                task_id, mapping={"registration_recovery": json.dumps(_recovery_disclosure(trial_metadata))}
+                task_id, mapping={"status": f"Fetching the {registries.REGISTRY_LABELS[registry]} registration"}
             )
-    else:
-        registry_label = "ClinicalTrials.gov Registration"
-        extract_nct = nct_extractor or extract_nct_id
-        nct_id = extract_nct(registration_id)
-        if trial_fetcher is None:
-            nested_trial, trial_metadata = extract_nested_trial_with_metadata(nct_id)
-        else:
-            nested_trial = trial_fetcher(nct_id)
-    prereg_text = "\n\n".join(
+        # ISRCTN keeps no version history (the requested version is reconstructed
+        # from the record's change notes); EudraCT and CTIS publish the current
+        # record only.
+        nested_trial, trial_metadata = await asyncio.to_thread(
+            registries.fetch_registration,
+            registry,
+            canonical_id,
+            version_selector,
+            ctgov_fetcher=extract_nested_trial_with_metadata,
+        )
+        registration_info = _recovery_disclosure(trial_metadata, canonical_id)
+        logger.info(
+            "Fetched trial registration: %s",
+            registration_info.get("version_label"),
+            extra={"task_id": task_id},
+        )
+        if redis_client and task_id:
+            await redis_client.hset(task_id, mapping={"registration_recovery": json.dumps(registration_info)})
+    prereg_text = saved_page_text or "\n\n".join(
         f"{dimension}\n\n" + "\n".join(f"{sub}\n{text}" for sub, text in subcomponents.items())
         for dimension, subcomponents in nested_trial.items()
     )
@@ -1990,7 +2065,7 @@ async def clinical_trial_comparison(
             )
         raise
 
-    result_obj = ComparisonResult(items=[])
+    result_obj = ComparisonResult(items=[], registration=registration_info)
     dimension_names = [
         (item.get("dimension") or "").strip()
         for item in dimensions_to_compare
@@ -2023,16 +2098,31 @@ async def clinical_trial_comparison(
                 "evidence_error": "",
             },
         )
-        registration_payload = await asyncio.to_thread(
-            build_json_evidence_source,
-            source_id="registration",
-            label=registry_label,
-            data=nested_trial,
-            chunk_prefix="PREREG",
-            metadata={"role": "registration", "comparison_type": "clinical_trials", **trial_metadata},
-            max_chunk_tokens=_embedding_max_chunk_tokens(),
-            embedding_model=_embedding_model(),
-        )
+        registration_metadata = {"role": "registration", "comparison_type": "clinical_trials", **trial_metadata}
+        if saved_page_text is not None:
+            registration_payload = await asyncio.to_thread(
+                build_file_evidence_source,
+                source_id="registration",
+                label=registry_label,
+                file_path=registration_file_path,
+                file_ext=registration_file_ext or Path(registration_file_path).suffix,
+                text=saved_page_text,
+                chunk_prefix="PREREG",
+                metadata=registration_metadata,
+                max_chunk_tokens=_embedding_max_chunk_tokens(),
+                embedding_model=_embedding_model(),
+            )
+        else:
+            registration_payload = await asyncio.to_thread(
+                build_json_evidence_source,
+                source_id="registration",
+                label=registry_label,
+                data=nested_trial,
+                chunk_prefix="PREREG",
+                metadata=registration_metadata,
+                max_chunk_tokens=_embedding_max_chunk_tokens(),
+                embedding_model=_embedding_model(),
+            )
         paper_payload = await asyncio.to_thread(
             build_file_evidence_source,
             source_id="paper",
@@ -3200,7 +3290,6 @@ def run_comparison(
     dimension_definition: str | None = None,
     top_k: int | None = None,
     embeddings_prefix: str | None = None,
-    append_rows: bool = False,
     corpus_cache: dict[str, EmbeddingCorpus] | None = None,
     previous_dimension_responses: list[ComparisonItem] | None = None,
     reasoning_effort: str | None = None,

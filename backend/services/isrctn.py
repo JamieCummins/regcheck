@@ -61,6 +61,8 @@ from typing import Any, Callable
 
 import requests
 
+from .registry_versions import VersionSelector, parse_version_selector
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -480,14 +482,27 @@ def recover_field(
     registered: date | None,
     last_updated: date | None,
     scalar: bool = False,
+    at: date | None = None,
+    at_name: str = "",
 ) -> FieldRecovery | None:
     """Choose the version of one field in force on ``start`` and grade it.
 
     A trial registered after recruitment started has no prospective version;
     its text is reconstructed as first registered instead, tiered
-    ``retrospective``."""
+    ``retrospective``.
+
+    ``at`` asks instead for the version in force on an explicit reference date
+    (a user-chosen registration version), described in the reasons as
+    ``at_name``; recruitment start then plays no part."""
     if not blocks:
         return None
+    if at is not None:
+        if registered is None or last_updated is None:
+            return FieldRecovery(
+                _joined(blocks) if not regular else blocks[0].text, "unverified",
+                "The record's registration or update date is missing; the current text is used.", len(blocks),
+            )
+        return _recover_at(blocks, regular, at, registered, last_updated, scalar, at_name or at.isoformat())
     if start is None or registered is None or last_updated is None:
         return FieldRecovery(
             _joined(blocks) if not regular else blocks[0].text, "unverified",
@@ -731,11 +746,22 @@ def extract_nested_trial_with_metadata(
     isrctn_id: str,
     *,
     xml_fetcher: Callable[[str], bytes] | None = None,
+    version: "VersionSelector | str | int | None" = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, Any]]:
     """Fetch ``isrctn_id`` and reconstruct the registration in force at
     recruitment start, as ``{section: {field: text}}`` (the same shape
     ``trials.extract_nested_trial_with_metadata`` returns for CT.gov) plus
-    metadata describing how each field was recovered."""
+    metadata describing how each field was recovered.
+
+    ``version`` (see ``registry_versions``) picks another reference point:
+    ``latest`` (the record as last updated), ``first`` (as registered) or a
+    date. ISRCTN has no numbered versions, so a version number is refused."""
+    selector = parse_version_selector(version)
+    if selector.kind == "number":
+        raise ValueError(
+            "ISRCTN records have no numbered versions. Use 'first', 'latest' or a date "
+            "(YYYY-MM-DD) to choose the registration version."
+        )
     isrctn_id = extract_isrctn_id(isrctn_id)
     trial = _parse_trial((xml_fetcher or fetch_isrctn_xml)(isrctn_id))
 
@@ -744,6 +770,26 @@ def extract_nested_trial_with_metadata(
     parts = _find(trial, "participants")
     start = _iso_date(_text(_find(parts, "recruitmentStart")))
     end = _iso_date(_text(_find(parts, "recruitmentEnd")))
+
+    # An explicit version is a reference date for the same field-by-field
+    # reconstruction that ``auto`` runs at recruitment start.
+    at: date | None = None
+    at_name = ""
+    if selector.kind == "latest":
+        at, at_name = last_updated, "the latest update"
+    elif selector.kind == "first":
+        at, at_name = registered, "registration"
+    elif selector.kind == "date":
+        at, at_name = selector.on, selector.on.isoformat() if selector.on else ""
+        if registered and at and at < registered:
+            raise ValueError(
+                f"{isrctn_id} was not registered until {registered.isoformat()}, so it has no "
+                f"version in force on {at_name}."
+            )
+    if not selector.is_auto and at is None:
+        raise ValueError(
+            f"{isrctn_id} doesn't record the date needed to select registration version '{selector}'."
+        )
 
     nested: dict[str, dict[str, str]] = {
         "Identification": {"ISRCTN": isrctn_id},
@@ -755,6 +801,7 @@ def extract_nested_trial_with_metadata(
         rec = recover_field(
             spec.blocks, spec.regular,
             start=start, registered=registered, last_updated=last_updated, scalar=spec.scalar,
+            at=at, at_name=at_name,
         )
         if rec is None:
             continue
@@ -765,7 +812,7 @@ def extract_nested_trial_with_metadata(
                 {
                     "field": spec.label,
                     "tier": rec.tier,
-                    "reason": rec.reason if rec.text else rec.reason + " The field was empty at recruitment start.",
+                    "reason": rec.reason if rec.text else rec.reason + f" The field was empty at {at_name or 'recruitment start'}.",
                     "versions": rec.versions,
                     "removed_additions": rec.removed_additions,
                 }
@@ -782,6 +829,7 @@ def extract_nested_trial_with_metadata(
     for item in fields_meta:
         summary[item["tier"]] = summary.get(item["tier"], 0) + 1
     prospective = None if (start is None or registered is None) else registered <= start
+    reference = at if at is not None else start
     metadata: dict[str, Any] = {
         "registry": "isrctn",
         "isrctn_id": isrctn_id,
@@ -790,7 +838,10 @@ def extract_nested_trial_with_metadata(
         "last_updated": last_updated.isoformat() if last_updated else None,
         "record_version": trial.get("version"),
         "prospective": prospective,
-        "source": "reconstructed" if start and last_updated and last_updated > start else "latest",
+        "version_selector": str(selector),
+        # The date the reconstruction targets (recruitment start under ``auto``).
+        "reference_date": reference.isoformat() if reference else None,
+        "source": "reconstructed" if reference and last_updated and last_updated > reference else "latest",
         "fields": fields_meta,
         "summary": summary,
     }

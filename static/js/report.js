@@ -1732,10 +1732,24 @@
         return d && !isNaN(d) ? d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : (value || "");
     }
 
-    // ISRCTN keeps no version history: the viewer discloses which registration
-    // version was reconstructed and how reliably each field was recovered.
+    // Trial-registry runs: the viewer discloses which registration version was
+    // compared (version_label, written by the server) and, for ISRCTN, which
+    // keeps no version history, how reliably each field was recovered.
     function recoveryRows(rec) {
-        if (!rec || rec.registry !== "isrctn") return [];
+        if (!rec) return [];
+        if (rec.version_label) {
+            const labelled = [["Registration version", rec.version_label]];
+            const tiers = {};
+            (Array.isArray(rec.fields) ? rec.fields : []).forEach((f) => {
+                (tiers[f.tier] = tiers[f.tier] || []).push(f.field);
+            });
+            Object.keys(RECOVERY_TIER_LABELS).forEach((tier) => {
+                if (tiers[tier] && tiers[tier].length) labelled.push([RECOVERY_TIER_LABELS[tier], tiers[tier].join(", ")]);
+            });
+            return labelled;
+        }
+        // Reports stored before version_label existed: ISRCTN only.
+        if (rec.registry !== "isrctn") return [];
         const rows = [];
         let version;
         if (rec.prospective === false) {
@@ -1758,8 +1772,9 @@
 
     function settingsRows(s) {
         const rec = s.registration_recovery;
-        const typeLabel = rec && rec.registry === "isrctn" && s.comparison_type === "clinical_trials"
-            ? "Clinical trial (ISRCTN)"
+        const registryLabel = rec && (rec.registry_label || (rec.registry === "isrctn" ? "ISRCTN" : ""));
+        const typeLabel = registryLabel && s.comparison_type === "clinical_trials"
+            ? `Clinical trial (${registryLabel})`
             : SETTINGS_TYPE_LABELS[s.comparison_type] || titleCase(s.comparison_type) || "Preregistration";
         const rows = [["Comparison", typeLabel]];
         rows.push(...recoveryRows(rec));
@@ -1820,7 +1835,24 @@
     // Reveal the (otherwise hidden) settings button once the status poll delivers
     // the settings used for this report. Offline/demo bundles carry no settings,
     // so the button stays hidden there.
+    // A registration with almost no text (e.g. an OSF stub whose content is in an
+    // attached file): say so above the report instead of presenting the verdicts
+    // as if a full registration had been compared. Absent on older reports.
+    function applyRegistrationWarning(settings) {
+        const box = document.getElementById("report-registration-warning");
+        if (!box) return;
+        const warning = settings && typeof settings === "object" ? settings.registration_warning : null;
+        const show = !!(warning && typeof warning === "object" && warning.message);
+        box.classList.toggle("d-none", !show);
+        if (!show) return;
+        const title = document.getElementById("report-registration-warning-title");
+        const message = document.getElementById("report-registration-warning-message");
+        if (title) title.textContent = `${warning.title || "Very little registration text was found"}.`;
+        if (message) message.textContent = ` ${warning.message}`;
+    }
+
     function applyReportSettings(settings) {
+        applyRegistrationWarning(settings);
         if (!els.settingsBtn || !settings || typeof settings !== "object") return;
         state.reportSettings = settings;
         els.settingsBtn.classList.remove("d-none");

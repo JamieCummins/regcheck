@@ -113,6 +113,3 @@ def reflow_text(text: str) -> str:
     return _ISOLATED_NEWLINE.sub(" ", text)
 
 
-def decode_and_normalize(data: bytes | str) -> str:
-    """Convenience: ``normalize_text(decode_bytes(data))``."""
-    return normalize_text(decode_bytes(data))

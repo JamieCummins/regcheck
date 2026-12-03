@@ -84,12 +84,15 @@ async def api_compare(
     experiment_text: str | None = Form(None),
     clinical_registration: str = Form("no"),
     registration_id: str | None = Form(None),
+    registration_version: str | None = Form(None),
+    registration_file: UploadFile | None = File(None),
     preregistration: UploadFile | None = File(None),
     osf_url: str | None = Form(None),
     paper: UploadFile | None = File(None),
     dimensions_data: str | None = Form(None),
     dimension_set: str | None = Form(None),
     visibility: str | None = Form(None),
+    thin_registration: str | None = Form(None),
 ):
     comparison_type = (
         "clinical_trials"
@@ -108,11 +111,14 @@ async def api_compare(
         experiment_number=experiment_number,
         experiment_text=experiment_text,
         registration_id=registration_id,
+        registration_version=registration_version,
+        registration_file=registration_file,
         preregistration=preregistration,
         osf_url=osf_url,
         paper=paper,
         dimensions_data=dimensions_data,
         visibility=visibility,
+        thin_registration=thin_registration,
         owner_override=user,
         source="api",
     )

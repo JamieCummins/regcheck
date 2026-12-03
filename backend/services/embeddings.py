@@ -6,19 +6,11 @@ import logging
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
-
-try:  # pragma: no cover - optional dependency
-    import nltk
-except ModuleNotFoundError:  # pragma: no cover - graceful fallback
-    nltk = None
-else:  # pragma: no cover
-    nltk.data.path.append("./nltk_data")
 
 try:  # pragma: no cover - optional dependency
     import tiktoken
@@ -34,34 +26,6 @@ class TextChunk:
     start: int
     end: int
 
-
-def _fallback_sentence_split(text: str) -> list[str]:
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return []
-    return [part.strip() for part in _SENTENCE_SPLIT_PATTERN.split(cleaned) if part.strip()]
-
-
-@lru_cache(maxsize=1)
-def _ensure_nltk_sentence_tokenizer() -> None:
-    if nltk is None:  # pragma: no cover - optional dependency
-        return
-
-    data_dir = Path("./nltk_data")
-    try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return
-
-    data_path = str(data_dir)
-    if data_path not in nltk.data.path:
-        nltk.data.path.append(data_path)
-
-    for resource in ("punkt_tab", "punkt"):
-        try:
-            nltk.download(resource, download_dir=data_path, quiet=True)
-        except Exception:
-            continue
 
 
 @lru_cache(maxsize=8)
@@ -496,12 +460,6 @@ def retrieve_relevant_chunks(
 def get_embedding(text: str, model: str = "text-embedding-3-large"):
     return openai_embed_segments([text], model=model)[0]
 
-
-def count_tokens(text: str, model_name: str = "gpt-4o") -> int:
-    if tiktoken is None:
-        raise RuntimeError("tiktoken is required for token counting")
-    encoding = tiktoken.encoding_for_model(model_name)
-    return len(encoding.encode(text))
 
 
 @dataclass(slots=True)
