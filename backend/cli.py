@@ -146,9 +146,9 @@ def _maybe_write_html_report(args, payload: dict, evidence_out: dict | None) -> 
     from backend.services.report_html import write_report_html
 
     evidence = evidence_out or {}
-    title = getattr(args, "report_title", None) or f"RegCheck · {Path(args.paper).stem}"
+    title = getattr(args, "report_title", None) or f"RegCheck: {Path(args.paper).stem}"
     items = payload.get("items", []) if isinstance(payload, dict) else []
-    meta = f"Model: {args.client} · parser: {args.parser_choice} · {len(items)} dimensions"
+    meta = f"Model: {args.client}, parser: {args.parser_choice}, {len(items)} dimensions"
     write_report_html(
         report_path,
         title=title,
@@ -675,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     general.add_argument(
         "--report-title",
-        help="Title shown in the --report-html report (defaults to 'RegCheck · <paper filename>').",
+        help="Title shown in the --report-html report (defaults to 'RegCheck: <paper filename>').",
     )
 
     _add_judgement_args(general)

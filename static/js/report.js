@@ -257,7 +257,7 @@
             els.statusText.textContent =
                 stateValue === "SUCCESS" ? "Report complete" :
                 stateValue === "FAILURE" ? "Processing failed" :
-                hasCounts ? `Processing · ${counts.processed}/${counts.total}` : "Processing";
+                hasCounts ? `Processing ${counts.processed}/${counts.total}` : "Processing";
         }
         // One-off "Report complete" toast, but only for a run we actually watched
         // progress through (not the demo/offline bundle that loads straight to SUCCESS).
@@ -1411,7 +1411,7 @@
         }
         if (tokens) parts.push(`${(tokens / 1000).toFixed(1)}k tokens`);
         if (cost.embedding_tokens) parts.push(`${(cost.embedding_tokens / 1000).toFixed(1)}k embed`);
-        return parts.join(" · ");
+        return parts.join(", ");
     }
 
     function updateCostLine() {
@@ -1714,7 +1714,17 @@
 
     /* ── report settings popover (read-only "View settings") ─────────────── */
 
-    const SETTINGS_MODEL_LABELS = { openai: "ChatGPT (GPT-5)", claude: "Claude Opus 4.8", gpustack: "Local model (GPUStack)" };
+    // Provider names only: the model that actually ran comes from the run's cost
+    // record (see settingsModelLabel), so a label here can't go stale.
+    const SETTINGS_MODEL_LABELS = { openai: "ChatGPT", claude: "Claude", deepseek: "DeepSeek", qwen: "Qwen", gpustack: "Local model (GPUStack)" };
+
+    function settingsModelLabel(client, cost) {
+        const provider = SETTINGS_MODEL_LABELS[client] || client || "";
+        const models = cost && Array.isArray(cost.models) ? cost.models : [];
+        const model = models.find((name) => name && !/embed/i.test(name));
+        if (provider && model) return `${provider} (${model})`;
+        return provider || model || "—";
+    }
     const SETTINGS_PARSER_LABELS = { pymupdf: "PyMuPDF", grobid: "GROBID", dpt2: "DPT-2", external: "External (bibr)" };
     const SETTINGS_TYPE_LABELS = { preregistration: "Preregistration", clinical_trials: "Clinical trial (ClinicalTrials.gov)", registered_report: "Registered report", registration_quality: "Registration quality" };
     const titleCase = (v) => String(v || "").replace(/^\w/, (c) => c.toUpperCase());
@@ -1778,7 +1788,7 @@
             : SETTINGS_TYPE_LABELS[s.comparison_type] || titleCase(s.comparison_type) || "Preregistration";
         const rows = [["Comparison", typeLabel]];
         rows.push(...recoveryRows(rec));
-        rows.push(["Model", SETTINGS_MODEL_LABELS[s.client] || s.client || "—"]);
+        rows.push(["Model", settingsModelLabel(s.client, state.reportCost)]);
         if (s.client === "openai" && s.reasoning_effort) rows.push(["Reasoning effort", titleCase(s.reasoning_effort)]);
         const parserLabel = (v) => SETTINGS_PARSER_LABELS[String(v || "").replace(/_fallback$/, "")] || v;
         let parserValue = SETTINGS_PARSER_LABELS[s.parser_choice] || s.parser_choice || "—";
