@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     {% include '_partials/head_assets.html' %}
     <meta name="robots" content="noindex,nofollow">
-    <title>Your profile &middot; {{ brand_name }}</title>
+    <title>{{ brand_name }} Your profile</title>
     <style>
       .profile-main { flex: 1; width: min(46rem, 100%); margin: 0 auto; padding: clamp(1.25rem, 3vw, 2.5rem) 1rem 2.5rem; }
       .profile-main h1 { font-size: clamp(1.7rem, 3vw, 2.2rem); margin: 0 0 0.3rem; }
@@ -128,8 +128,8 @@
             <div class="key-row__main">
               <div class="key-row__name {{ 'revoked' if not k.is_active else '' }}">{{ k.name or 'Unnamed key' }}{% if not k.is_active %} (revoked){% endif %}</div>
               <div class="key-row__meta">
-                <code>{{ k.prefix }}…</code> · created {{ k.created_at.strftime('%d %b %Y') }} ·
-                {{ k.request_count }} request{{ '' if k.request_count == 1 else 's' }}{% if k.last_used_at %} · last used {{ k.last_used_at.strftime('%d %b %Y') }}{% endif %}
+                <code>{{ k.prefix }}…</code>, created {{ k.created_at.strftime('%d %b %Y') }},
+                {{ k.request_count }} request{{ '' if k.request_count == 1 else 's' }}{% if k.last_used_at %}, last used {{ k.last_used_at.strftime('%d %b %Y') }}{% endif %}
               </div>
             </div>
             {% if k.is_active %}

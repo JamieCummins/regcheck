@@ -347,7 +347,7 @@
                 <div class="postrun-status">
                     <div class="postrun-status__report">
                         <span class="postrun-status__label{% if _failed %} is-error{% endif %}" id="report-label">{% if _done %}Report ready{% elif _failed %}Report unavailable{% else %}Generating report{% endif %}</span>
-                        <span class="postrun-status__sub" id="report-sub">{% if not _done and not _failed %}{% if total_dimensions %}· {{ processed_dimensions or 0 }} / {{ total_dimensions }} dimensions{% else %}· working…{% endif %}{% endif %}</span>
+                        <span class="postrun-status__sub" id="report-sub">{% if not _done and not _failed %}{% if total_dimensions %}{{ processed_dimensions or 0 }} / {{ total_dimensions }} dimensions{% else %}working…{% endif %}{% endif %}</span>
                     </div>
                     {% if show_account %}
                     <span class="postrun-status__step" id="step-label">Step 1 of 2</span>
@@ -534,10 +534,10 @@
                 labelEl.textContent = "Generating report";
                 labelEl.classList.remove("is-error");
                 if (total != null && processed != null) {
-                    subEl.textContent = `· ${processed} / ${total} dimensions`;
+                    subEl.textContent = `${processed} / ${total} dimensions`;
                     fillEl.style.width = Math.max(Math.round((processed / total) * 100), 5) + "%";
                 } else {
-                    subEl.textContent = "· working…";
+                    subEl.textContent = "working…";
                 }
             }
 

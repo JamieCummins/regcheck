@@ -40,7 +40,7 @@ def test_build_standalone_report_html_is_self_contained():
         None, "general_preregistration", _sample_payloads()
     )
     html = build_standalone_report_html(
-        title="RegCheck · demo",
+        title="RegCheck: demo",
         items=items,
         manifest=manifest,
         render_data=render_data,

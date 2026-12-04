@@ -1400,7 +1400,7 @@ body.is-col-resizing * {
 
 /* Quote cards that could not be anchored in the rendered documents. */
 .evidence-card.is-unlocated .evidence-card__id::after {
-    content: " · not located";
+    content: " (not located)";
     color: var(--rc-faint);
     font-weight: 400;
     text-transform: none;

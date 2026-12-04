@@ -461,12 +461,8 @@ body:not(.results-page) .table-responsive tbody + tbody {
     flex-wrap: wrap;
     align-items: center;
     justify-content: center;
-    gap: 0.5rem;
+    gap: 0.35rem 1.35rem;
     margin-top: 0.6rem;
-}
-.footer-sep {
-    opacity: 0.5;
-    user-select: none;
 }
 .page-background,
 :root,

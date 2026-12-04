@@ -291,7 +291,7 @@
             .then((data) => {
               const saved = data.title || next;
               titleEl.textContent = saved;
-              document.title = saved + " · {{ brand_name }}";
+              document.title = "{{ brand_name }} Report: " + saved;
               flash("Report renamed");
             })
             .catch(() => { titleEl.textContent = renameOriginal; flash("Could not rename report"); })
